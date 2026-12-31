@@ -1,16 +1,21 @@
-FROM pytorch/pytorch:2.13.0-cuda13.2-cudnn9-runtime
+FROM pytorch/pytorch:2.16.0-cuda13.5-cudnn9-runtime
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
 COPY requirements.txt .
 
-RUN python -m pip install --break-system-packages --upgrade pip && \
-    python -m pip install --break-system-packages --no-cache-dir -r requirements.txt
+# Drop --extra-index-url and torch so the base image's CUDA torch stays untouched
+RUN grep -vE '^(torch|--extra-index-url|\s*$)' requirements.txt > requirements-gpu.txt && \
+    uv pip install --system --no-cache -r requirements-gpu.txt && \
+    rm requirements-gpu.txt
 
 COPY . .
 
-CMD ["python", "app.py"]
+EXPOSE 8000
+
+CMD ["python", "-m", "uvicorn", "src.main:app", "--host", "0.0.0.0", "--port", "8000"]

@@ -2,6 +2,6 @@ services:
   app:
     image: ghcr.io/varun-sai-500/segment-and-track-anything:latest
     ports:
-      - "7860:7860"
+      - "8000:8000"
     gpus: all
     restart: unless-stopped
