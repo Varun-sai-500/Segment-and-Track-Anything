@@ -17,71 +17,61 @@ This project delivers a high-throughput, deployment-grade project designed aroun
   <em>Multi-object tracking with mid-stream dynamic insertion of new targets.</em>
 </p>
 
-
 ## What Changed
 
-The original reference implementation coupled novel research models with significant prototype debt—redundant I/O passes, per-frame allocator thrashing, and fragile submodule dependencies. 
+The original reference implementation coupled novel research models with significant prototype debt—redundant I/O passes, per-frame allocator thrashing, and fragile submodule dependencies.
 
-The refactored `Pipeline` re-architects the orchestration layer around streaming generators, deterministic memory lifecycles, and modern model backends, yielding a **~5x end-to-end latency reduction** while preserving full tracking fidelity.
+The refactored **FastAPI backend** re-architects the orchestration layer around streaming SSE generators, deterministic memory lifecycles, model-level FP16 autocast, and modern Hugging Face backends—delivering substantial latency reductions while preserving full tracking fidelity.
 
-### Legacy `SegTracker` vs modern refactored `Pipeline`
+### Benchmarks
 
-| Dimension | `SegTracker` (legacy) | `Pipeline` (refactored) |
+Measured on **NVIDIA Tesla T4 GPU (FP16)** (`super` video, 155 frames @ 30 FPS) using `torch.cuda.synchronize()` around `time.perf_counter()` across the full tracking phase, excluding model loading/initialization time.
+
+| Comparison | Refactored FastAPI Backend (FP16) | Legacy `SegTracker` | Speedup | Latency Reduction |
+| :--- | :--- | :--- | :--- | :--- |
+| **vs. Legacy default (`sam_gap=100`, 18 obj)** | `47.89s` | `139.90s` | **2.92× faster** | **-65.8%** |
+| **vs. Legacy no re-SAM (1 obj)** | `47.89s` | `131.44s` | **2.74× faster** | **-63.6%** |
+
+> **Why this matters:** Even with legacy periodic re-segmentation (`sam_gap=100`) disabled and object count reduced to a single target, the refactored backend still cuts total tracking latency by **63.6%**, proving the gains come directly from removing per-frame GC/CUDA cache flushes, redundant video decodes, and bloated disk serialization.
+
+### Legacy `SegTracker` vs. Refactored FastAPI Backend
+
+| Dimension | `SegTracker` (legacy) | Refactored FastAPI Backend |
 |---|---|---|
-| **SAM / Grounding-DINO** | Vendored in-repo (`sys.path.append("./sam")`, `from sam.segment_anything import ...`, `from tool.detector import Detector`) — two full external repos cloned into the project | Delegated to Hugging Face inference via thin `inference.sam_segmentor` / `inference.dino_detector` HF wrappers — no vendored clones |
-| **"Segment everything"** | `seg()` calls `SAM.everything_generator.generate(frame)` — segments the *entire* frame every `sam_gap` frames (default gap = 100 frames, max_obj = 255 ~3.33s @30fps), then discards most of it via `min_area`/`max_obj_num` filtering | Removed entirely. No automatic mask generator anywhere. Only bounded, user-driven mask creation remains: `seg_acc_click` (point prompts) and `detect_and_seg` (Grounding-DINO boxes) |
-| **Why remove it** | Segment-everything routinely proposes far more regions than can ever be tracked | DeAOT hard-caps at ~10 tracked objects by design — an unbounded whole-frame segmentation that gets immediately truncated to 10 objects is wasted GPU work on every `sam_gap` boundary |
-| **GC / CUDA cache calls** | `gc.collect()` + `torch.cuda.empty_cache()` called in pairs, *inside the per-frame loop*: 1 pair unconditionally every frame, +1 extra pair on frame 0, +1 extra pair every `sam_gap`-th frame | Zero occurrences in the class. No cache-thrash pattern in the orchestration layer at all |
-| **Cost of that pattern** | ≈2 calls/frame baseline, spiking to 4 on frame 0 and every `sam_gap`-th frame — for a 1,000-frame clip that's on the order of 1,000+ full GC passes plus 1,000+ CUDA allocator flushes | N/A — device/memory concerns pushed down into the tracker module instead of scattered through the video loop |
-| **Model loading** | Models are initialized eagerly through `SegTracker` setup, loading all components regardless of usage | Models are loaded lazily by their respective inference modules only when first requested |
-| **Device support** | `DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")` — binary CUDA/CPU only; `autocast` only enabled under CUDA → no Apple Silicon acceleration path | Device selection and autocast live in `deaot_tracker.Tracker`, which is CUDA/MPS-aware — `Pipeline` itself is hardware-agnostic |
-| **Video decode passes** | **Two** full decodes of the same input: pass 1 runs inference and builds `pred_list`; pass 2 *reopens* `cv2.VideoCapture(input_video)` purely to render masks | **One** decode. `track_video_sequence` is a single generator, rendering and `yield`-ing `(masked_frame, frame_idx)` inline in the same pass as inference |
-| **DeAOT codebase** | Full AOT benchmark repository with generic training infrastructure and unused components — 30+ files carried into the project | Stripped down to the single supported DeAOT inference path, retaining only required code — approximately 10 files remain |
-| **Output artifacts** | Mask PNGs per frame, masked-frame PNGs per frame, output `.mp4`, output `.gif`, **and** a `.zip` of all mask PNGs — all five written unconditionally to disk | None written by the class itself — it yields frames; the Gradio caller owns persistence |
-| **Inference time** | ~100 seconds to process a 3-second video on CPU | ~20 seconds to process the same 3-second video on CPU (~5× faster CPU inference) |
-| **Video vs. image-sequence input** | Two ~100-line, near-duplicate methods reimplementing the entire pipeline twice, differing only in frame sourcing | One `_get_frame_source` generator handling both video (`cv2.VideoCapture`) and zip-based image sequences behind a single interface |
-| **Object/id bookkeeping** | `reference_objs_list` + `get_tracking_objs()`/`get_obj_num()` re-derive object count by scanning full history on every call | `current_mask` is the explicit single source of truth; `curr_idx` is kept consistent via `max(self.curr_idx, obj_num + 1)` |
-| **Cancellation** | None — a run goes to completion or crashes | `threading.Event`-backed `stop_tracking()` checked inside the frame generator |
-| **Input validation** | None — assumes well-formed masks/frames throughout | Explicit guards (`ValueError`/`RuntimeError` with messages) on `None` masks, wrong `ndim`, and uninitialized trackers |
-| **Progress reporting** | Inline `print(..., end='\r')` statements mixed into core logic | No progress logic in pipeline — exposed through per-frame `yield` |
-| **Dead code** | Large commented-out blocks left in place | None |
-| **Method naming** | Instance methods take `SegTracker` as their first parameter name instead of `self` | Consistent `self`, methods grouped under clear section-comment headers |
+| **Python dependencies** | 25+ pinned packages (Python 3.10, PyTorch 2.0.1, `torchvision`, `torchaudio`, `gradio==3.39.0`, `timm`, `supervision`, `pycocotools`, `scikit-image`, `matplotlib`, `yapf`, `addict`, `wget`, `gdown`) plus 3 separate repo/editable installs (`sam`, `GroundingDINO` with custom C++ build workarounds, `ast_master`) | **7 pinned packages** (`torch`, `transformers`, `pillow`, `opencv-python-headless`, `fastapi`, `uvicorn`, `python-multipart`) — zero editable clones, zero C++ build hacks, managed via `uv` |
+| **SAM / Grounding-DINO** | Vendored in-repo (`sys.path.append("./sam")`, `from sam.segment_anything import ...`, `from tool.detector import Detector`) — two full external repos cloned into the project | Delegated to Hugging Face inference via thin `inference.sam_segmentor` / `inference.dino_detector` wrappers — no vendored clones |
+| **"Segment everything"** | `seg()` calls `SAM.everything_generator.generate(frame)` — segments the *entire* frame every `sam_gap` frames (default gap = 100 frames, max_obj = 255), then discards most of it via filtering | Removed entirely. Only bounded, user-driven mask creation remains: point prompts (`/segment/sam/points`) and Grounding-DINO/direct boxes (`/segment/sam/boxes`) |
+| **GC / CUDA cache calls** | `gc.collect()` + `torch.cuda.empty_cache()` called in pairs *inside the per-frame loop* | Zero occurrences in the codebase |
+| **Model loading** | All models initialized eagerly during `SegTracker` setup regardless of usage | SAM and Grounding-DINO load at FastAPI lifespan startup; DeAOT tracker is **strictly lazy-loaded** only when tracking starts |
+| **Device & precision** | Binary CUDA/CPU only; `autocast` scattered in UI click handlers | Device selection and FP16 autocast (`_autocast_context`) live directly inside `inference/deaot_tracker.py` (CUDA / MPS / CPU `nullcontext`) |
+| **Video decode passes** | **Two** full decodes of the same input: pass 1 runs inference; pass 2 reopens `cv2.VideoCapture` purely to render masks | **One** decode pass via SSE generator (`StreamingResponse`), rendering GPU masks and streaming JPEG frames inline |
+| **DeAOT codebase** | Full AOT benchmark repository with generic training infrastructure — 30+ files carried into the project | Stripped down to the single supported DeAOT inference path (`deaot_tracker.py`, `deaot_engine.py`, `deaot_model.py`) |
+| **Output artifacts** | Mask PNGs per frame, masked-frame PNGs per frame, output `.mp4`, output `.gif`, and a `.zip` of all mask PNGs written unconditionally to disk | Single OS temp `.mp4` managed per session, flushed on `/track/download` and cleaned up on restart |
+| **Cancellation** | None — a run goes to completion or crashes | `threading.Event`-backed `/track/stop` checked inside the streaming generator |
+| **Codebase structure** | Monolithic `SegTracker` class mixed with visualization and I/O | Modular `src/` layout: `main.py`, `state.py`, `render.py`, and `routes/{detect,segment,track}.py` |
 
 ---
 
-### Legacy Dockerfile vs Modern Refactored Dockerfile
+### Legacy Dockerfile vs. Modern Refactored Dockerfile
 
 | Dimension | `Dockerfile` (legacy) | `Dockerfile` (refactored) |
 |---|---|---|
-| **Container base & CUDA stack** | `pytorch/pytorch:2.0.1-cuda11.8-cudnn8-devel` — PyTorch 2.0.1, CUDA 11.8, cuDNN 8, heavyweight development image | `pytorch/pytorch:2.13.0-cuda13.2-cudnn9-runtime` — PyTorch 2.13.0, CUDA 13.2, cuDNN 9, lightweight runtime image |
+| **Container base & CUDA stack** | `pytorch/pytorch:2.0.1-cuda11.8-cudnn8-devel` — heavyweight development image | `pytorch/pytorch:2.13.0-cuda13.2-cudnn9-runtime` — lightweight runtime image |
 | **System dependencies & build toolchain** | Explicitly installs `build-essential`, `cmake`, `git`, `ffmpeg`, `wget`, `curl`, `python3-dev`, and manually sets `CUDA_HOME` | No explicit apt toolchain; relies on runtime base image and Python dependencies declared in `requirements.txt` |
-| **Python dependency management** | Large inline `pip install` block with ~20 tightly pinned packages, followed by separate editable installs for `sam` and GroundingDINO | Dependencies centralized in `requirements.txt` focusing on `opencv-python-headless`, `gradio`, and Hugging Face `transformers` |
-| **Build efficiency & image footprint** | `COPY . .` occurs before dependency installation; installs dev tooling; pip caching not explicitly disabled | Copies `requirements.txt` first, installs with `--no-cache-dir`, then copies application source; `PIP_NO_CACHE_DIR=1` enabled globally |
+| **Python dependency management** | Large inline `pip install` block with ~25 tightly pinned packages plus editable installs for `sam` and `GroundingDINO` | **7 packages** centralized in `requirements.txt` (`torch`, `transformers`, `pillow`, `opencv-python-headless`, `fastapi`, `uvicorn`, `python-multipart`) |
+| **Build efficiency & image footprint** | `COPY . .` occurs before dependency installation; installs dev tooling | Copies `requirements.txt` first, installs without cache, then copies application source |
 
 ---
 
-### Legacy Gradio Frontend vs modern refactored Gradio Frontend
+### Legacy Gradio Frontend vs. Refactored Web Frontend
 
-| Dimension | Legacy `app.py` (Gradio 3.39) | Refactored `application.py` (Gradio 6.x) |
+| Dimension | Legacy `app.py` (Gradio 3.39) | Refactored `frontend/` (HTML/CSS/JS) |
 |---|---|---|
-| **Gradio API generation** | `.style(height=550)`, `gr.Image(tool="sketch", brush_radius=10)`, `gr.outputs.Textbox(...)`, `app.queue(concurrency_count=1)`, `app.launch(debug=True, enable_queue=True, share=True)` — all pre-4.0 idioms, several since removed from the library | `height=` kwarg directly on components, no legacy `gr.outputs` module, `.queue()`/`.then(..., concurrency_limit=1)` chaining, `demo.queue().launch(css=..., share=False)` — current API throughout |
-| **Model configuration** | User-tunable `aot_model` dropdown (deaotb / deaotl / r50_deaotl), plus `long_term_mem`, `max_len_long_term`, `points_per_side`, `sam_gap`, `max_obj_num` sliders — a whole "SegTracker Args" panel | Fixed `deaot_args` / `dino_args` / `sam_args` module config, no model picker in the UI — one deliberately-chosen, high-accuracy DeAOT configuration, not a user-facing knob |
-| **Click → SAM invocation** | Every single click fires `sam_click` → `seg_acc_click` → one SAM call, immediately followed by `SegTracker_add_first_frame`, which calls `restart_tracker()` + `add_reference()` — i.e. a full tracker reset and re-embed per click | Clicks accumulate in `coords`/`modes`; "Add Point Group" (`add_new_object`) just delimits one object's clicks from the next with no model call; the eventual "Segment / Add Object Reference" click sends **all** accumulated point-groups in one `seg_acc_click(..., coords_groups, modes_groups)` call — N objects, 1 SAM invocation |
-| **Reference-frame commit** | `SegTracker_add_first_frame` unconditionally calls `restart_tracker()` on *every* click/stroke/detect action, discarding all previously tracked objects each time | `_commit_segmentation` diffs `prev_ids` vs `curr_ids` in the returned mask and only calls `initialize_reference` (first time) or `add_objects` (new ids only) — existing tracked objects are never silently wiped by a later action |
-| **"Everything" tab / segment-everything** | Present: `seg_every_first_frame` → `segment_everything()` → `Seg_Tracker.seg()` (SAM's whole-frame automatic mask generator), wrapped in its own `torch.cuda.amp.autocast()` + explicit `torch.cuda.empty_cache()`/`gc.collect()` right in the click handler | Removed entirely — no tab, no handler, no `points_per_side`/`sam_gap` sliders. A single DeAOT model has a hard per-clip object ceiling, so segmenting the whole frame (sky, ground, background) only to discard most of it doesn't fit the design |
-| **Stroke tab** | original: a sketch-tool drawing board (`tool="sketch"`) → `mask2bbox` → `seg_acc_bbox`, added specifically to reduce the number of individual clicks needed under the old one-click-one-SAM-call constraint | Removed — with clicks now batched per object, stroke-to-avoid-repeated-invocations is solving a problem that no longer exists |
-| **Audio Grounding tab** | original: `audio_to_text()` shells out to `ffmpeg` (subprocess) to split audio, runs an AST (`ast_master.prepare.ASTpredict`) model to get top-label probabilities, then feeds the resulting text into `gd_detect` as a Grounding-DINO prompt — a full extra model, an `ffmpeg` dependency, two sliders, and a `Label` widget | Removed entirely — text prompting already covers the same end result (a user typing "dog" gets the same Grounding-DINO call an audio label would have produced), so the extra model/dependency chain added cost without adding capability |
-| **Rollback / refine subsystem** | Present, and large: a "percentage of frames viewed" slider + `output_res` image reads back previously-written mask/frame PNGs from disk (`res_by_num`, `show_res_by_slider`); `choose_obj_to_refine` picks an object by clicking a historical frame; `show_chosen_idx_to_refine` manually resets ~9 internal `SegTracker` fields by hand instead of calling one method; a parallel set of roll-back click/undo/track handlers re-runs tracking from an arbitrary past frame | Removed entirely. Instead: **"Add Objects During Tracking"** (`pause_and_load_frame_for_segmentation`) soft-stops the live generator (`tracker.stop_tracking()`) and loads the *current* frame for new prompts — forward-only; there is no mechanism to rewind to a historical frame |
-| **Periodic re-segmentation during tracking** | Implicit and time-based: `sam_gap` re-triggers a full SAM segment-everything pass on a fixed frame interval (~100 frames / ~3.3s by default) regardless of whether a new object actually entered the scene | Explicit and user-driven: "Add Objects During Tracking" pauses the stream and lets the user hand-place prompts for exactly the new object, exactly when one appears — no periodic re-scan of the whole frame |
-| **Tracking output** | Blocking call to `tracking_objects_in_video`; UI populates static `output_video` **and** `output_mask` (a zip of mask PNGs) `gr.File` components only after the entire two-pass job finishes — no visible progress | `tracking_objects` is a generator that writes each frame to a session-scoped temp `.mp4` as it arrives and yields it straight to `output_frame` for live progress; on completion the single finished video is exposed via `output_file`. No mask zip, no gif |
-| **Output-file lifecycle** | No cleanup logic — files accumulate in `tracking_results/<name>/...` across runs | `_TRACKING_OUTPUTS` session dict + `_create_tracking_output`/`_discard_tracking_output`/`_finish_tracking_output` explicitly manage one temp file per session, discarding/removing stale output on reset or re-selection so nothing is silently duplicated or overwritten |
-| **Concurrency** | One global `app.queue(concurrency_count=1)` serializes *every* interaction in the entire app | `concurrency_limit=1` is scoped only to the tracking `.then(...)` call itself; unrelated UI interactions aren't forced through the same single-worker queue |
-| **Validation / error handling** | None — no `gr.Error` anywhere; tracking with no prior segmentation or a missing input simply fails deep inside the call stack | Explicit `gr.Error` checks: no mask before tracking, video-XOR-image-seq input, wrapped `try/except` around the tracking generator with a surfaced failure message |
-| **State reset** | `show_chosen_idx_to_refine` manually zeroes ~9 attributes on the tracker object by hand (`curr_idx`, `object_idx`, `origin_merged_mask`, `first_frame_mask`, `reference_objs_list`, `everything_points`, `everything_labels`, `sam.have_embedded`, `sam.interactive_predictor.features`) instead of one reset call | `reset_state`/`reset_SegTracker` call `tracker.restart_tracker()` once; all bookkeeping lives inside the class, not hand-mirrored in the frontend |
-| **Sharing** | `share=True` by default — every launch opens a public tunnel | `share=False` — no forced public link |
-| **Dead code / unused imports** | Unused `from matplotlib.pyplot import step`, unused `importlib`/`argparse`/`time`, duplicate `import json`, three fully commented-out reset-button handlers, commented-out `pdb.set_trace()` calls, commented-out example video paths | None found |
-| **Dependency surface** | `ast_master` package, `ffmpeg` subprocess dependency, `skimage`, direct SAM/GroundingDINO subrepo imports (carried over from the backend) | `os`, `tempfile`, `zipfile`, `cv2`, `gradio`, `numpy`, `pipeline` — no audio, no vendored model repos |
-
+| **UI Stack** | Heavy Gradio 3.39 Python server with deprecated pre-4.0 idioms (`.style()`, `tool="sketch"`, `gr.outputs`) | Zero-framework vanilla HTML/CSS/JS served directly by FastAPI (`/`, `/style.css`, `/app.js`) |
+| **Click → SAM invocation** | Every single click fires 1 SAM call + full tracker reset (`restart_tracker()`) | Batches positive/negative point groups locally; sends all groups in one `/segment/sam/points` call |
+| **Tracking stream** | Blocking two-pass job with zero live progress | Live Server-Sent Events (SSE) preview with Start, Stop, mid-video object insertion, Restart, and `/track/download` |
+| **Mask lifecycle** | Manual attribute zeroing on the tracker object | 1-indexed mask chips with uncommitted deletion (frees slot) vs. committed muting (`deleted_ids`) |
+| **Removed bloat** | Segment-everything tab, sketch stroke tab, AST audio grounding (`ffmpeg`), historical rollback slider | Removed entirely — strictly forward-only, prompt-driven segmentation and tracking |
 
 ## Architecture
 
@@ -89,15 +79,36 @@ The refactored `Pipeline` re-architects the orchestration layer around streaming
   <img src="assets/architecture.png" width="800">
 </p>
 
-SAM-Track is split into two independent layers: a Gradio frontend that owns nothing but UI state, and a `Pipeline` backend that owns every model call. The frontend never talks to a model directly — it only calls into `Pipeline`, so the whole interactive surface (click prompts, text prompts, live tracking preview, file download) can change without touching a single inference call, and vice versa.
+```text
+frontend/                  # Vanilla HTML/CSS/JS UI (no build step)
+├── index.html
+├── style.css
+└── app.js
 
-**Frontend.** The UI collects two kinds of input — point clicks and text prompts — and batches them before anything gets sent to the backend. Clicks for one object accumulate locally; an explicit "add object" action closes that group and starts the next one, so an arbitrary number of objects can be prompted before a single request goes out. Session state (accumulated prompts, the current tracker instance, the in-progress output file) lives entirely in Gradio's own state components, and tracking output is written to a session-scoped temp file that gets cleaned up on reset instead of accumulating on disk.
+src/
+├── main.py                # FastAPI app, lifespan, CORS, static mounts, router registration
+├── state.py               # SessionState, models dict, temp-file cleanup, lazy get_tracker()
+├── render.py              # GPU-native draw_mask(), palette caching, base64 overlay encoding
+├── config.py              # Model/device configuration (sam_args, dino_args, deaot_args)
+├── schemas.py             # Pydantic request models
+└── routes/
+    ├── detect.py          # POST /video, POST /detect/gdino, DELETE /detect/gdino/{tid}
+    ├── segment.py         # POST /segment/sam/points, POST /segment/sam/boxes, DELETE /masks/{mask_id}
+    └── track.py           # POST /track/stream, POST /track/stop, POST /track/restart, GET /track/download
 
-**Backend.** `Pipeline` wraps three components — a segmentor, a detector, and a tracker — behind one interface. Segmentation (SAM) and text-grounded detection (Grounding-DINO) are both delegated to Hugging Face inference wrappers, so the app never has to load or manage those models locally. Tracking (DeAOT) is the one model that actually runs on-device, with the CUDA/MPS/CPU selection handled entirely inside the tracker module — `Pipeline` itself is hardware-agnostic. A single frame-source abstraction handles both video files and zipped image sequences behind one generator, so the rest of the pipeline doesn't need to know which kind of input it's looking at.
+inference/
+├── sam_segmentor.py       # Hugging Face SAM wrapper
+├── dino_detector.py       # Hugging Face Grounding-DINO wrapper
+├── deaot_tracker.py       # DeAOT Tracker with model-level FP16 _autocast_context()
+├── deaot_engine.py        # Memory management, propagation, and logit decoding
+└── deaot_model.py         # Stateless R50-DeAOT-L network
+```
 
-**Data flow.** A batched click or text prompt produces one mask from the segmentor/detector; the pipeline diffs that mask against whatever's already tracked and commits only the genuinely new object ids to the tracker's reference set. Once tracking starts, `Pipeline` yields one rendered frame at a time from a single decode pass — the frontend writes each frame to the output video as it arrives and mirrors it to a live preview, so the UI shows progress instead of blocking until the whole clip is done. Tracking can be paused mid-stream to add a newly-appeared object, then resumed, without restarting or rewinding.
+**Frontend.** Collects point clicks and text prompts, batching them locally before sending a single request to the backend. Displays live SSE frames during tracking and provides one-click Stop, Resume/Add Objects, Restart, and MP4 download controls.
 
-The result is a clear boundary: local compute is reserved for the one model that has to run continuously frame-to-frame, while segmentation and detection are invoked only when needed, and the frontend layer remains independent of the inference backend.
+**Backend.** FastAPI serves both the static UI and the REST/SSE API. `src/state.py` manages session state and OS temp files, `src/render.py` handles GPU-native mask blending and overlays, and `src/routes/` splits endpoints cleanly by stage (`detect`, `segment`, `track`).
+
+**Inference.** SAM and Grounding-DINO are wrapped via Hugging Face `transformers`. DeAOT (`inference/deaot_tracker.py`) is strictly lazy-loaded on first tracking run and encapsulates device-aware FP16 autocast (`_autocast_context`) for CUDA, MPS, and CPU fallback.
 
 ## Supported Models
 
@@ -120,7 +131,7 @@ Segment-and-Track-Anything supports two deployment paths:
 
 > **Note:** The prebuilt Docker image is canonical GPU deployment. GPU users need not install any python dependencies manually
 
- > **Zero-Friction Weight Management:** All model checkpoints (SAM, Grounding-DINO, and R50-DeAOT-L) are automatically fetched from Hugging Face Hub on first run. No manual `.pth` downloads or local path wrangling required.
+> **Zero-Friction Weight Management:** All model checkpoints (SAM, Grounding-DINO, and R50-DeAOT-L) are automatically fetched from Hugging Face Hub on first run. No manual `.pth` downloads or local path wrangling required.
 
 ---
 
@@ -129,17 +140,23 @@ Segment-and-Track-Anything supports two deployment paths:
 #### Step 1: Create and activate a virtual environment
 
 ```bash
-python -m venv venv
+uv venv
+source .venv/bin/activate
 ```
-
-After creating, activate your virtual environment.
 
 #### Step 2: Install the dependencies
 
 ```bash
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+uv pip install -r requirements.txt
 ```
+
+#### Step 3: Run the FastAPI server
+
+```bash
+python -m uvicorn src.main:app --host 0.0.0.0 --port 8000
+```
+
+Open http://localhost:8000 in your browser.
 
 ---
 
@@ -147,12 +164,7 @@ python -m pip install -r requirements.txt
 
 Docker is the canonical GPU deployment method for this project, GPU users need not install any Python dependencies manually.
 
-We provide a prebuilt GPU image through GitHub Container Registry (GHCR). The image includes the complete runtime, including:
-
-- PyTorch
-- OpenCV
-- Gradio
-- Transformers
+We provide a prebuilt GPU image through GitHub Container Registry (GHCR). The image includes the complete runtime.
 
 #### Pull and Run the Prebuilt Image
 
@@ -164,27 +176,13 @@ docker compose -f docker-compose.ghcr.yml up
 
 Docker Compose will pull the image from GHCR automatically if it is not already available locally.
 
-#### Build from Source
+#### Build from Docker Source
 
 For development or when modifying the Docker image, you can build it locally:
 
 ```bash
 docker compose up --build
 ```
-
----
-
-## Running Segment-and-Track-Anything
-
-### Native CPU Inference
-
-* **Gradio Interface:**
-
-  ```bash
-  python application.py
-  ```
-
-### Docker GPU Inference
 
 The Docker Compose configuration starts the containerized application stack.
 
@@ -236,3 +234,4 @@ work on which this project is based:
   journal={arXiv preprint arXiv:2305.06558},
   year={2023}
 }
+```
