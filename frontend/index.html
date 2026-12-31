@@ -7,13 +7,12 @@
   <link rel="stylesheet" href="style.css" />
 </head>
 <body>
- 
+
   <div class="panel">
     <header class="brand">
       <h1>Segment and Track Anything</h1>
-      <span class="hint">Max 10 objects per tracking session</span>
     </header>
- 
+
     <!-- 1. VIDEO INPUT -->
     <div class="card">
       <h3>Video</h3>
@@ -21,7 +20,7 @@
       <input type="file" id="videoInput" accept="video/*" />
       <label id="frameInfo">No video loaded yet.</label>
     </div>
- 
+
     <!-- 2. CLICK PROMPT (SAM POINTS) -->
     <div class="card">
       <h3>Click Prompt (SAM Points)</h3>
@@ -38,7 +37,7 @@
       <button class="yellow" onclick="runSamPoints()">Segment / Add Object Reference</button>
       <span class="hint">Left-click = selected mode. Right-click = always Negative.</span>
     </div>
- 
+
     <!-- 3. TEXT PROMPT (GROUNDING DINO) -->
     <div class="card">
       <h3>Text Prompt (GroundingDINO)</h3>
@@ -57,31 +56,27 @@
       <div class="chips" id="tidChips"></div>
       <button class="yellow" onclick="runSamFromGdino()">Segment Remaining TIDs (SAM)</button>
     </div>
- 
+
     <!-- 4. DIRECT SAM (BBOX) -->
     <div class="card">
       <h3>Direct SAM (Boxes)</h3>
-      <textarea id="directBoxes" placeholder="[[x0, y0, x1, y1]]">[[50, 50, 300, 300], [400, 120, 620, 480]]</textarea>
+      <textarea id="directBoxes" placeholder="[[x0, y0, x1, y1]]"></textarea>
       <button class="secondary" onclick="runSamDirectBoxes()">Run SAM on Boxes</button>
     </div>
- 
+
     <!-- 5. ACTIVE MASKS (1-INDEXED, 0=BG) -->
     <div class="card">
       <h3>Active Masks (1-indexed, max 10)</h3>
       <div class="chips" id="maskChips"><span style="font-size:12px;color:#777;">None yet</span></div>
     </div>
- 
+
     <!-- 6. DeAOT TRACKING -->
     <div class="card">
       <h3>DeAOT Tracker</h3>
       <div class="row">
         <div>
           <label>Start Frame</label>
-          <input type="number" id="startFrame" value="0" min="0" />
-        </div>
-        <div>
-          <label>FPS (fallback)</label>
-          <input type="number" id="trackFps" value="30" min="1" />
+          <input type="number" id="startFrame" value="0" readonly />
         </div>
       </div>
       <label><input type="checkbox" id="addObjectsMode" /> Add new objects (resume mid-video)</label>
@@ -89,21 +84,21 @@
         <button class="track" id="trackBtn" onclick="startTracking()">▶ Track</button>
         <button class="stop" id="stopBtn" onclick="stopTracking()" disabled>■ Stop</button>
       </div>
-      <a href="http://127.0.0.1:8000/track/download" download="tracked_output.mp4" style="text-decoration:none;">
-        <button class="secondary" type="button">⬇ Download Tracked Video</button>
+      <a href="/track/download" download="tracked_output.mp4" style="text-decoration:none;display:block;">
+        <button class="secondary" type="button" style="width:100%;">⬇ Download Tracked Video</button>
       </a>
       <button class="secondary" onclick="restartTracker()">↺ Restart All</button>
     </div>
   </div>
- 
+
   <div class="viewer">
-    <div id="status">Ready. Backend: http://127.0.0.1:8000</div>
+    <div id="status">Ready</div>
     <div class="canvas-wrap">
       <img id="preview" alt="Preview" />
       <canvas id="dotOverlay"></canvas>
     </div>
   </div>
- 
+
   <script src="app.js"></script>
 </body>
 </html>

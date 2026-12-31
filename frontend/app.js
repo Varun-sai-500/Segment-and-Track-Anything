@@ -1,4 +1,6 @@
-const API = "http://127.0.0.1:8000";
+const API = "";
+const MAX_OBJECTS = 10;
+
 const statusEl = document.getElementById("status");
 const previewEl = document.getElementById("preview");
 const dotCanvas = document.getElementById("dotOverlay");
@@ -138,12 +140,29 @@ function renderTidChips(boxesObj) {
   });
 }
 
-function renderMaskChips(objectIds) {
+function renderMaskChips(objectIds, slotsUsed = null, deletedIds = []) {
   maskChipsEl.innerHTML = "";
-  if (!objectIds || !objectIds.length) {
-    maskChipsEl.innerHTML = '<span style="font-size:12px;color:#777;">None</span>';
+  const activeCount = objectIds ? objectIds.length : 0;
+  const used = slotsUsed !== null ? slotsUsed : activeCount;
+  const remaining = Math.max(0, MAX_OBJECTS - used);
+
+  const note = document.createElement("div");
+  note.style.cssText = "font-size:12px;color:#b45309;margin-bottom:4px;width:100%;";
+  let text = `${used}/${MAX_OBJECTS} slots used · ${remaining} left`;
+  if (deletedIds && deletedIds.length > 0) {
+    text += ` (${deletedIds.length} muted — slot burned)`;
+  }
+  note.textContent = text;
+  maskChipsEl.appendChild(note);
+
+  if (!activeCount) {
+    const empty = document.createElement("span");
+    empty.style.cssText = "font-size:12px;color:#777;";
+    empty.textContent = "None";
+    maskChipsEl.appendChild(empty);
     return;
   }
+
   objectIds.forEach((id) => {
     const btn = document.createElement("button");
     btn.className = "danger";
@@ -176,7 +195,7 @@ document.getElementById("videoInput").addEventListener("change", async (e) => {
     resetPointState();
     showBase64(data.preview_b64);
     renderTidChips({});
-    renderMaskChips([]);
+    renderMaskChips([], 0, []);
     setStatus("Video loaded. Click on the image, run GroundingDINO, or enter direct boxes.");
   } catch (err) {
     setStatus(`Error: ${err.message}`, true);
@@ -208,7 +227,7 @@ async function runSamPoints() {
     });
     resetPointState();
     showBase64(data.preview_b64);
-    renderMaskChips(data.object_ids);
+    renderMaskChips(data.object_ids, data.slots_used, data.deleted_ids);
     setStatus(`SAM segmented ${data.mask_count} mask(s): IDs ${JSON.stringify(data.object_ids)}`);
   } catch (err) {
     setStatus(`Error: ${err.message}`, true);
@@ -260,7 +279,7 @@ async function runSamFromGdino() {
       body: JSON.stringify({}),
     });
     showBase64(data.preview_b64);
-    renderMaskChips(data.object_ids);
+    renderMaskChips(data.object_ids, data.slots_used, data.deleted_ids);
     setStatus(`SAM segmented ${data.mask_count} mask(s): IDs ${JSON.stringify(data.object_ids)}`);
   } catch (err) {
     setStatus(`Error: ${err.message}`, true);
@@ -279,7 +298,7 @@ async function runSamDirectBoxes() {
       body: JSON.stringify({ boxes }),
     });
     showBase64(data.preview_b64);
-    renderMaskChips(data.object_ids);
+    renderMaskChips(data.object_ids, data.slots_used, data.deleted_ids);
     setStatus(`SAM segmented ${data.mask_count} mask(s): IDs ${JSON.stringify(data.object_ids)}`);
   } catch (err) {
     setStatus(`Error: ${err.message}`, true);
@@ -291,7 +310,7 @@ async function deleteMask(id) {
   try {
     const data = await apiFetch(`/masks/${id}`, { method: "DELETE" });
     showBase64(data.preview_b64);
-    renderMaskChips(data.object_ids);
+    renderMaskChips(data.object_ids, data.slots_used, data.deleted_ids);
     setStatus(`Deleted ID:${id}. Remaining IDs: ${JSON.stringify(data.object_ids)}`);
   } catch (err) {
     setStatus(`Error: ${err.message}`, true);
@@ -314,7 +333,6 @@ async function startTracking() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         start_frame: parseInt(startFrameEl.value, 10) || 0,
-        fps: parseFloat(document.getElementById("trackFps").value) || 30.0,
         add_objects_mode: addObjectsModeEl.checked,
       }),
       signal: trackAbort.signal,
@@ -352,10 +370,12 @@ async function startTracking() {
             setStatus(`Tracking paused at frame ${payload.stopped_at}. Click points to add new objects or resume.`);
           }
         } else {
-          showBase64(payload.preview_b64, payload.mime || "image/jpeg");
-          startFrameEl.value = payload.frame_idx;
-          renderMaskChips(payload.object_ids);
-          setStatus(`Tracking frame ${payload.frame_idx} | Active IDs: ${JSON.stringify(payload.object_ids)}`);
+          if (payload.preview_b64) showBase64(payload.preview_b64, payload.mime || "image/jpeg");
+          if (payload.frame_idx !== undefined) {
+            startFrameEl.value = payload.frame_idx;
+            renderMaskChips(payload.object_ids || [], payload.slots_used ?? null, payload.deleted_ids || []);
+            setStatus(`Tracking frame ${payload.frame_idx} | Active IDs: ${JSON.stringify(payload.object_ids || [])}`);
+          }
         }
       }
     }
@@ -389,7 +409,7 @@ async function restartTracker() {
     setCanvasLocked(false);
     resetPointState();
     renderTidChips({});
-    renderMaskChips([]);
+    renderMaskChips([], 0, []);
     if (data.preview_b64) showBase64(data.preview_b64);
     setStatus("Tracker restarted — back to clean frame 0.");
   } catch (err) {
