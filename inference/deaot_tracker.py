@@ -1,12 +1,23 @@
+from contextlib import nullcontext
+
 import torch
 from huggingface_hub import hf_hub_download
 from inference.deaot_engine import DeAOTEngine, VideoTransform
 from inference.deaot_model import DeAOT
 
 
+def _autocast_context(device: str):
+    if device.startswith("cuda"):
+        return torch.amp.autocast(device_type="cuda", dtype=torch.float16)
+    elif device.startswith("mps"):
+        return torch.amp.autocast(device_type="mps", dtype=torch.float16)
+    return nullcontext()
+
+
 class Tracker:
     def __init__(self, deaot_args: dict):
         self.device = torch.device(deaot_args["device"])
+        self._device_type = self.device.type
         self.max_obj_num = deaot_args.get("max_obj_num", 10)
         self.max_long_edge = deaot_args.get("max_long_edge", 1040)
 
@@ -60,12 +71,13 @@ class Tracker:
                 f"Initial mask shape {tuple(mask_2d.shape)} does not match frame size {self._orig_size}."
             )
         img_t, mask_t = self.transform(frame.to(self.device), mask_2d)
-        self.engine.initialize(
-            img_t.unsqueeze(0),
-            mask_t,
-            obj_nums=obj_num,
-            frame_step=frame_step,
-        )
+        with _autocast_context(self._device_type):
+            self.engine.initialize(
+                img_t.unsqueeze(0),
+                mask_t,
+                obj_nums=obj_num,
+                frame_step=frame_step,
+            )
         self._last_mask = mask_2d.clone()
 
     @torch.inference_mode()
@@ -84,11 +96,12 @@ class Tracker:
             )
         merged = torch.where(new_mask > 0, new_mask, self._last_mask)
 
-        self.engine.add_objects(
-            merged.unsqueeze(0),
-            obj_nums=obj_num,
-            frame_step=frame_step,
-        )
+        with _autocast_context(self._device_type):
+            self.engine.add_objects(
+                merged.unsqueeze(0),
+                obj_nums=obj_num,
+                frame_step=frame_step,
+            )
         self._last_mask = merged.clone()
 
     def delete_object(self, obj_id: int) -> None:
@@ -105,11 +118,11 @@ class Tracker:
             )
 
         img_t, _ = self.transform(frame.to(self.device))
-        self.engine.propagate(img_t.unsqueeze(0))
-
-        logits = self.engine.decode_logits(output_size=self._orig_size)
-        pred_mask = torch.argmax(logits, dim=1, keepdim=True)  # (1, 1, H, W)
-        self.engine.update_memory(pred_mask)
+        with _autocast_context(self._device_type):
+            self.engine.propagate(img_t.unsqueeze(0))
+            logits = self.engine.decode_logits(output_size=self._orig_size)
+            pred_mask = torch.argmax(logits, dim=1, keepdim=True)  # (1, 1, H, W)
+            self.engine.update_memory(pred_mask)
         self._last_mask = pred_mask.squeeze(0).squeeze(0).int()
         return pred_mask
 
