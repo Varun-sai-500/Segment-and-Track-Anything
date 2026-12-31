@@ -10,10 +10,10 @@ WORKDIR /app
 COPY requirements.txt .
 
 # Drop --extra-index-url and torch so the base image's CUDA torch stays untouched
-RUN grep -vE '^(torch|--extra-index-url|\s*$)' requirements.txt > requirements-gpu.txt && \
-    uv pip install --system --no-cache -r requirements-gpu.txt && \
+RUN grep -vE '^(torch|--extra-index-url|[[:space:]]*$)' requirements.txt > requirements-gpu.txt && \
+    uv pip install --system --no-cache --break-system-packages -r requirements-gpu.txt && \
     rm requirements-gpu.txt
-
+    
 COPY . .
 
 EXPOSE 8000
