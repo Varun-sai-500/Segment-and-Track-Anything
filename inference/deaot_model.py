@@ -264,15 +264,21 @@ class LocalGatedPropagation(nn.Module):
 
         relative_emb = relative_emb.view(n, self.num_head, ws, h * w)
         unfolded_k = self.pad_and_unfold(k).view(n * self.num_head, self.d_att, ws, h, w)
-        unfolded_v = self.pad_and_unfold(v).view(n, self.num_head, self.hidden_dim, ws, h * w)
 
         qk = (q.unsqueeze(2) * unfolded_k).sum(dim=1).view(n, self.num_head, ws, h * w)
         qk = qk + relative_emb
         qk = qk.masked_fill(qk_mask.bool(), -1e8 if qk.dtype == torch.float32 else -1e4)
 
         local_attention = torch.softmax(qk, dim=2)
-        output = (local_attention.unsqueeze(2) * unfolded_v).sum(dim=3)
-        output = output.permute(3, 0, 1, 2).reshape(h * w, n, -1)
+
+        if self.num_head != 1:
+            raise NotImplementedError("Chunked local attention assumes num_head=1.")
+        chunks = []
+        for v_c in v.split(64, dim=1):
+            uv = self.pad_and_unfold(v_c).view(n, v_c.shape[1], ws, h * w)
+            chunks.append(torch.einsum("bwl,bcwl->bcl", local_attention[:, 0], uv))
+        output = torch.cat(chunks, dim=1).permute(2, 0, 1)
+
         output = output * u
         output = self.dw_conv(output, size_2d)
         output = self.projection(output)

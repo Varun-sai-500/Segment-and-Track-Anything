@@ -122,11 +122,33 @@ class DeAOTEngine:
         self.input_size_2d: Optional[Tuple[int, int]] = None
         self.enc_size_2d: Optional[Tuple[int, int]] = None
 
-        self.long_term_memories: Optional[Tuple[Memory, ...]] = None
+        self._ref_memories: List[Tuple[Memory, ...]] = []
+        self._pred_memories: List[Tuple[Memory, ...]] = []
         self.short_term_memories_list: List[Tuple[Memory, ...]] = []
 
         self._curr_enc_embs: Optional[Tuple[Tensor, Tensor, Tensor, Tensor]] = None
         self._curr_lstt_output: Optional[LSTTOutput] = None
+
+    @property
+    def long_term_memories(self) -> Optional[Tuple[Memory, ...]]:
+        all_mems = self._pred_memories + self._ref_memories
+        if not all_mems:
+            return None
+        if len(all_mems) == 1:
+            return all_mems[0]
+        num_layers = len(all_mems[0])
+        return tuple(
+            Memory(
+                k=torch.cat([m[i].k for m in all_mems], dim=0),
+                v=torch.cat([m[i].v for m in all_mems], dim=0),
+                id_v=(
+                    torch.cat([m[i].id_v for m in all_mems], dim=0)
+                    if all_mems[0][i].id_v is not None
+                    else None
+                ),
+            )
+            for i in range(num_layers)
+        )
 
     def _require_initialized(self) -> None:
         if not self.is_initialized:
@@ -196,10 +218,8 @@ class DeAOTEngine:
         self._curr_enc_embs = enc_embs
         self._curr_lstt_output = lstt_out
 
-        if self.long_term_memories is None:
-            self.long_term_memories = lstt_out.long_memories
-        else:
-            self._append_long_term_memory(lstt_out.long_memories)
+        # Prepend newest reference; references are never evicted.
+        self._ref_memories.insert(0, lstt_out.long_memories)
 
         self.short_term_memories_list = [lstt_out.short_memories]
         self.last_mem_step = self.frame_step
@@ -295,33 +315,6 @@ class DeAOTEngine:
     # Memory Management
     # ------------------------------------------------------------------
 
-    def _append_long_term_memory(self, new_memories: Tuple[Memory, ...]) -> None:
-        token_num = new_memories[0].k.shape[0]
-        updated = []
-        for new_mem, old_mem in zip(new_memories, self.long_term_memories):
-            def _cat(new_e: Optional[Tensor], old_e: Optional[Tensor]) -> Optional[Tensor]:
-                if new_e is None or old_e is None:
-                    return None
-                if old_e.shape[0] >= self.max_len_long_term * token_num:
-                    if self.max_len_long_term == 1:
-                        return new_e
-                    # Always preserve the original reference at the tail;
-                    # drop the oldest predicted memory right in front of it.
-                    ref_e = old_e[-token_num:]
-                    keep_pred = max(0, self.max_len_long_term - 2) * token_num
-                    pred_e = old_e[:keep_pred]
-                    old_e = torch.cat([pred_e, ref_e], dim=0)
-                return torch.cat([new_e, old_e], dim=0)
-
-            updated.append(
-                Memory(
-                    k=_cat(new_mem.k, old_mem.k),
-                    v=_cat(new_mem.v, old_mem.v),
-                    id_v=_cat(new_mem.id_v, old_mem.id_v),
-                )
-            )
-        self.long_term_memories = tuple(updated)
-
     @torch.no_grad()
     def update_memory(
         self,
@@ -354,5 +347,6 @@ class DeAOTEngine:
             not skip_long_term_update
             and self.frame_step - self.last_mem_step >= self.long_term_mem_gap
         ):
-            self._append_long_term_memory(fused_layers)
+            self._pred_memories.insert(0, fused_layers)
+            self._pred_memories = self._pred_memories[: self.max_len_long_term]
             self.last_mem_step = self.frame_step

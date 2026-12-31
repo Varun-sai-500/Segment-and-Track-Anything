@@ -35,6 +35,16 @@ class Tracker:
         self._orig_size: tuple[int, int] | None = None
         self._last_mask: torch.Tensor | None = None
 
+    def _to_2d_mask(self, mask: torch.Tensor) -> torch.Tensor:
+        m = mask.to(self.device).int()
+        if m.dim() == 4 and m.shape[:2] == (1, 1):
+            m = m.squeeze(0).squeeze(0)
+        elif m.dim() == 3 and m.shape[0] == 1:
+            m = m.squeeze(0)
+        if m.dim() != 2:
+            raise ValueError(f"Expected 2D mask (H, W), got shape {tuple(m.shape)}.")
+        return m
+
     @torch.inference_mode()
     def initialize(
         self,
@@ -44,14 +54,19 @@ class Tracker:
         frame_step: int = 0,
     ) -> None:
         self._orig_size = tuple(frame.shape[:2])
-        img_t, mask_t = self.transform(frame.to(self.device), mask.to(self.device))
+        mask_2d = self._to_2d_mask(mask)
+        if tuple(mask_2d.shape) != self._orig_size:
+            raise ValueError(
+                f"Initial mask shape {tuple(mask_2d.shape)} does not match frame size {self._orig_size}."
+            )
+        img_t, mask_t = self.transform(frame.to(self.device), mask_2d)
         self.engine.initialize(
             img_t.unsqueeze(0),
             mask_t,
             obj_nums=obj_num,
             frame_step=frame_step,
         )
-        self._last_mask = mask.to(self.device).int().clone()
+        self._last_mask = mask_2d.clone()
 
     @torch.inference_mode()
     def add_objects(
@@ -60,16 +75,14 @@ class Tracker:
         obj_num: int,
         frame_step: int,
     ) -> None:
-        new_mask = mask.to(self.device).int()
-        if new_mask.dim() == 4:
-            new_mask = new_mask.squeeze(0).squeeze(0)
-        elif new_mask.dim() == 3:
-            new_mask = new_mask.squeeze(0)
-
-        if self._last_mask is not None and self._last_mask.shape == new_mask.shape:
-            merged = torch.where(new_mask > 0, new_mask, self._last_mask)
-        else:
-            merged = new_mask
+        new_mask = self._to_2d_mask(mask)
+        if self._last_mask is None:
+            raise RuntimeError("Tracker is not initialized. Call initialize() first.")
+        if new_mask.shape != self._last_mask.shape:
+            raise ValueError(
+                f"New mask shape {tuple(new_mask.shape)} does not match tracked mask shape {tuple(self._last_mask.shape)}."
+            )
+        merged = torch.where(new_mask > 0, new_mask, self._last_mask)
 
         self.engine.add_objects(
             merged.unsqueeze(0),
