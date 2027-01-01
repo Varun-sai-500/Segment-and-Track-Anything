@@ -3,6 +3,8 @@ from contextlib import nullcontext
 
 import torch
 from huggingface_hub import hf_hub_download
+from tqdm import tqdm
+
 from inference.deaot_engine import DeAOTEngine, VideoTransform
 from inference.deaot_model import DeAOT
 
@@ -22,17 +24,25 @@ class Tracker:
         self.max_obj_num = deaot_args.get("max_obj_num", 10)
         self.max_long_edge = deaot_args.get("max_long_edge", 1040)
 
-        ckpt_path = hf_hub_download(
-            repo_id=deaot_args["repo_id"],
-            filename=deaot_args["model_filename"],
-        )
+        with tqdm(total=3, desc="Loading DeAOT") as pbar:
+            pbar.set_postfix_str("downloading/locating checkpoint")
+            ckpt_path = hf_hub_download(
+                repo_id=deaot_args["repo_id"],
+                filename=deaot_args["model_filename"],
+            )
+            pbar.update(1)
 
-        self.model = DeAOT(max_obj_num=self.max_obj_num).to(self.device)
-        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=True)
-        state_dict = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
-        state_dict = {k.removeprefix("module."): v for k, v in state_dict.items()}
-        self.model.load_state_dict(state_dict, strict=True)
-        self.model.eval()
+            pbar.set_postfix_str("loading weights")
+            self.model = DeAOT(max_obj_num=self.max_obj_num).to(self.device)
+            ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=True)
+            pbar.update(1)
+
+            pbar.set_postfix_str("building state dict")
+            state_dict = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+            state_dict = {k.removeprefix("module."): v for k, v in state_dict.items()}
+            self.model.load_state_dict(state_dict, strict=True)
+            self.model.eval()
+            pbar.update(1)
 
         self.transform = VideoTransform(
             device=self.device,
