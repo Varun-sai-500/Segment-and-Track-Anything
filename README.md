@@ -9,7 +9,7 @@
 
 While the original architecture validated the mathematical feasibility of this pipeline, its reference implementation suffered from severe prototype debt: unconstrained per-frame memory allocation, redundant multi-pass video decodes, and brittle submodule coupling.
 
-This project delivers a high-throughput, deployment-grade project designed around streaming execution, bounded memory lifecycles, and a minimal, modern inference stack.
+This project delivers a high-throughput, deployment-grade **pipeline** designed around streaming execution, bounded memory lifecycles, and a minimal, modern inference stack.
 
 <p align="center">
   <img src="assets/demo.gif" width="100%">
@@ -23,16 +23,17 @@ The original reference implementation coupled novel research models with signifi
 
 The refactored **FastAPI backend** re-architects the orchestration layer around streaming SSE generators, deterministic memory lifecycles, model-level FP16 autocast, and modern Hugging Face backends—delivering substantial latency reductions while preserving full tracking fidelity.
 
+
 ### Benchmarks
 
-Measured on **NVIDIA Tesla T4 GPU (FP16)** (`super` video, 155 frames @ 30 FPS) using `torch.cuda.synchronize()` around `time.perf_counter()` across the full tracking phase, excluding model loading/initialization time.
+Measured on **NVIDIA GPU (FP16, 155 frames @ 30 FPS)** using `torch.cuda.synchronize()` around `time.perf_counter()` across the full tracking stream (`decode+h2d`, `track`, `mask_sync`, `draw+sync`, `mp4_write`), excluding model loading/initialization time.
 
-| Comparison | Refactored FastAPI Backend (FP16) | Legacy `SegTracker` | Speedup | Latency Reduction |
+| Comparison | Refactored `Pipeline` (FP16) | Legacy `SegTracker` | Speedup | Latency Reduction |
 | :--- | :--- | :--- | :--- | :--- |
-| **vs. Legacy default (`sam_gap=100`, 18 obj)** | `47.89s` | `139.90s` | **2.92× faster** | **-65.8%** |
-| **vs. Legacy no re-SAM (1 obj)** | `47.89s` | `131.44s` | **2.74× faster** | **-63.6%** |
+| **vs. Legacy default (`sam_gap=100`, 18 obj)** | **`12.64s`** | `139.90s` | **11.07× faster** | **-91.0%** |
+| **vs. Legacy no re-SAM (1 obj)** | **`12.64s`** | `131.44s` | **10.40× faster** | **-90.4%** |
 
-> **Why this matters:** Even with legacy periodic re-segmentation (`sam_gap=100`) disabled and object count reduced to a single target, the refactored backend still cuts total tracking latency by **63.6%**, proving the gains come directly from removing per-frame GC/CUDA cache flushes, redundant video decodes, and bloated disk serialization.
+> **Breakdown (Refactored `track_video_stream`):** `track` `10.02s` (79.2%) · `mp4_write` `1.52s` (12.0%) · `decode+h2d` `0.54s` (4.3%) · `draw+sync` `0.43s` (3.4%) · `mask_sync` `0.13s` (1.0%). Even with legacy periodic re-segmentation disabled and object count reduced to a single target, the refactored pipeline eliminates **90.4%** of total tracking latency.
 
 ### Legacy `SegTracker` vs. Refactored FastAPI Backend
 
