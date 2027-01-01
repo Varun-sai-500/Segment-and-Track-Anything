@@ -44,7 +44,7 @@ Measured on **NVIDIA GPU (FP16, 155 frames @ 30 FPS)** using `torch.cuda.synchro
 | **"Segment everything"** | `seg()` calls `SAM.everything_generator.generate(frame)` — segments the *entire* frame every `sam_gap` frames (default gap = 100 frames, max_obj = 255), then discards most of it via filtering | Removed entirely. Only bounded, user-driven mask creation remains: point prompts (`/segment/sam/points`) and Grounding-DINO/direct boxes (`/segment/sam/boxes`) |
 | **GC / CUDA cache calls** | `gc.collect()` + `torch.cuda.empty_cache()` called in pairs *inside the per-frame loop* | Zero occurrences in the codebase |
 | **Model loading** | All models initialized eagerly during `SegTracker` setup regardless of usage | SAM and Grounding-DINO load at FastAPI lifespan startup; DeAOT tracker is **strictly lazy-loaded** only when tracking starts |
-| **Device & precision** | Binary CUDA/CPU only; `autocast` scattered in UI click handlers | Device selection and FP16 autocast (`_autocast_context`) live directly inside `inference/deaot_tracker.py` (CUDA / MPS / CPU `nullcontext`) |
+| **Device & precision** | Binary CUDA/CPU only; `autocast` scattered in UI click handlers | Device selection and FP16 autocast (`_autocast_context`) live directly inside `inference` folder (CUDA / MPS / CPU `nullcontext`) |
 | **Video decode passes** | **Two** full decodes of the same input: pass 1 runs inference; pass 2 reopens `cv2.VideoCapture` purely to render masks | **One** decode pass via SSE generator (`StreamingResponse`), rendering GPU masks and streaming JPEG frames inline |
 | **DeAOT codebase** | Full AOT benchmark repository with generic training infrastructure — 30+ files carried into the project | Stripped down to the single supported DeAOT inference path (`deaot_tracker.py`, `deaot_engine.py`, `deaot_model.py`) |
 | **Output artifacts** | Mask PNGs per frame, masked-frame PNGs per frame, output `.mp4`, output `.gif`, and a `.zip` of all mask PNGs written unconditionally to disk | Single OS temp `.mp4` managed per session, flushed on `/track/download` and cleaned up on restart |
@@ -57,7 +57,7 @@ Measured on **NVIDIA GPU (FP16, 155 frames @ 30 FPS)** using `torch.cuda.synchro
 
 | Dimension | `Dockerfile` (legacy) | `Dockerfile` (refactored) |
 |---|---|---|
-| **Container base & CUDA stack** | `pytorch/pytorch:2.0.1-cuda11.8-cudnn8-devel` — heavyweight development image | `pytorch/pytorch:2.13.0-cuda13.2-cudnn9-runtime` — lightweight runtime image |
+| **Container base & CUDA stack** | `pytorch/pytorch:2.0.1-cuda11.8-cudnn8-devel` — heavyweight development image | `pytorch/pytorch:2.16.0-cuda13.5-cudnn9-runtime` — lightweight runtime image |
 | **System dependencies & build toolchain** | Explicitly installs `build-essential`, `cmake`, `git`, `ffmpeg`, `wget`, `curl`, `python3-dev`, and manually sets `CUDA_HOME` | No explicit apt toolchain; relies on runtime base image and Python dependencies declared in `requirements.txt` |
 | **Python dependency management** | Large inline `pip install` block with ~25 tightly pinned packages plus editable installs for `sam` and `GroundingDINO` | **7 packages** centralized in `requirements.txt` (`torch`, `transformers`, `pillow`, `opencv-python-headless`, `fastapi`, `uvicorn`, `python-multipart`) |
 | **Build efficiency & image footprint** | `COPY . .` occurs before dependency installation; installs dev tooling | Copies `requirements.txt` first, installs without cache, then copies application source |
