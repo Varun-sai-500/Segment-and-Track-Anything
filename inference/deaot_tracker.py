@@ -1,3 +1,4 @@
+import threading
 from contextlib import nullcontext
 
 import torch
@@ -43,6 +44,7 @@ class Tracker:
             short_term_mem_skip=deaot_args.get("short_term_mem_skip", 1),
             max_len_long_term=deaot_args.get("max_len_long_term", 9999),
         )
+        self._lock = threading.Lock()
         self._orig_size: tuple[int, int] | None = None
         self._last_mask: torch.Tensor | None = None
 
@@ -64,21 +66,22 @@ class Tracker:
         obj_num: int,
         frame_step: int = 0,
     ) -> None:
-        self._orig_size = tuple(frame.shape[:2])
-        mask_2d = self._to_2d_mask(mask)
-        if tuple(mask_2d.shape) != self._orig_size:
-            raise ValueError(
-                f"Initial mask shape {tuple(mask_2d.shape)} does not match frame size {self._orig_size}."
-            )
-        img_t, mask_t = self.transform(frame.to(self.device), mask_2d)
-        with _autocast_context(self._device_type):
-            self.engine.initialize(
-                img_t.unsqueeze(0),
-                mask_t,
-                obj_nums=obj_num,
-                frame_step=frame_step,
-            )
-        self._last_mask = mask_2d.clone()
+        with self._lock:
+            self._orig_size = tuple(frame.shape[:2])
+            mask_2d = self._to_2d_mask(mask)
+            if tuple(mask_2d.shape) != self._orig_size:
+                raise ValueError(
+                    f"Initial mask shape {tuple(mask_2d.shape)} does not match frame size {self._orig_size}."
+                )
+            img_t, mask_t = self.transform(frame.to(self.device), mask_2d)
+            with _autocast_context(self._device_type):
+                self.engine.initialize(
+                    img_t.unsqueeze(0),
+                    mask_t,
+                    obj_nums=obj_num,
+                    frame_step=frame_step,
+                )
+            self._last_mask = mask_2d.clone()
 
     @torch.inference_mode()
     def add_objects(
@@ -87,46 +90,54 @@ class Tracker:
         obj_num: int,
         frame_step: int,
     ) -> None:
-        new_mask = self._to_2d_mask(mask)
-        if self._last_mask is None:
-            raise RuntimeError("Tracker is not initialized. Call initialize() first.")
-        if new_mask.shape != self._last_mask.shape:
-            raise ValueError(
-                f"New mask shape {tuple(new_mask.shape)} does not match tracked mask shape {tuple(self._last_mask.shape)}."
-            )
-        merged = torch.where(new_mask > 0, new_mask, self._last_mask)
+        with self._lock:
+            new_mask = self._to_2d_mask(mask)
+            if self._last_mask is None:
+                raise RuntimeError("Tracker is not initialized. Call initialize() first.")
+            if new_mask.shape != self._last_mask.shape:
+                raise ValueError(
+                    f"New mask shape {tuple(new_mask.shape)} does not match tracked mask shape {tuple(self._last_mask.shape)}."
+                )
+            merged = torch.where(new_mask > 0, new_mask, self._last_mask)
 
-        with _autocast_context(self._device_type):
-            self.engine.add_objects(
-                merged.unsqueeze(0),
-                obj_nums=obj_num,
-                frame_step=frame_step,
-            )
-        self._last_mask = merged.clone()
+            with _autocast_context(self._device_type):
+                self.engine.add_objects(
+                    merged.unsqueeze(0),
+                    obj_nums=obj_num,
+                    frame_step=frame_step,
+                )
+            self._last_mask = merged.clone()
 
     def delete_object(self, obj_id: int) -> None:
-        self.engine.delete_object(obj_id)
+        with self._lock:
+            self.engine.delete_object(obj_id)
+            if self._last_mask is not None:
+                self._last_mask = torch.where(
+                    self._last_mask == obj_id, 0, self._last_mask
+                )
 
     @torch.inference_mode()
     def track_and_update(self, frame: torch.Tensor) -> torch.Tensor:
-        frame_size = tuple(frame.shape[:2])
-        if self._orig_size is None:
-            self._orig_size = frame_size
-        elif frame_size != self._orig_size:
-            raise ValueError(
-                f"Frame size changed from {self._orig_size} to {frame_size} during tracking."
-            )
+        with self._lock:
+            frame_size = tuple(frame.shape[:2])
+            if self._orig_size is None:
+                self._orig_size = frame_size
+            elif frame_size != self._orig_size:
+                raise ValueError(
+                    f"Frame size changed from {self._orig_size} to {frame_size} during tracking."
+                )
 
-        img_t, _ = self.transform(frame.to(self.device))
-        with _autocast_context(self._device_type):
-            self.engine.propagate(img_t.unsqueeze(0))
-            logits = self.engine.decode_logits(output_size=self._orig_size)
-            pred_mask = torch.argmax(logits, dim=1, keepdim=True)  # (1, 1, H, W)
-            self.engine.update_memory(pred_mask)
-        self._last_mask = pred_mask.squeeze(0).squeeze(0).int()
-        return pred_mask
+            img_t, _ = self.transform(frame.to(self.device))
+            with _autocast_context(self._device_type):
+                self.engine.propagate(img_t.unsqueeze(0))
+                logits = self.engine.decode_logits(output_size=self._orig_size)
+                pred_mask = torch.argmax(logits, dim=1, keepdim=True)  # (1, 1, H, W)
+                self.engine.update_memory(pred_mask)
+            self._last_mask = pred_mask.squeeze(0).squeeze(0).int()
+            return pred_mask
 
     def restart(self) -> None:
-        self.engine.reset()
-        self._orig_size = None
-        self._last_mask = None
+        with self._lock:
+            self.engine.reset()
+            self._orig_size = None
+            self._last_mask = None
