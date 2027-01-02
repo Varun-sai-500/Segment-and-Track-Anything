@@ -39,9 +39,10 @@ function showBase64(b64, mime = "image/png") {
 }
 
 function syncOverlaySize() {
-  if (!previewEl.naturalWidth) return;
-  dotCanvas.width = previewEl.naturalWidth;
-  dotCanvas.height = previewEl.naturalHeight;
+  const { naturalWidth: w, naturalHeight: h } = previewEl;
+  if (!w || (dotCanvas.width === w && dotCanvas.height === h)) return;
+  dotCanvas.width = w;
+  dotCanvas.height = h;
   redrawDots();
 }
 
