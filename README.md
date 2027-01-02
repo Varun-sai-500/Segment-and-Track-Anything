@@ -26,14 +26,14 @@ The refactored **FastAPI backend** re-architects the orchestration layer around 
 
 ### Benchmarks
 
-Measured on **NVIDIA GPU (FP16, 155 frames @ 30 FPS)** using `torch.cuda.synchronize()` around `time.perf_counter()` across the full tracking stream (`decode+h2d`, `track`, `mask_sync`, `draw+sync`, `mp4_write`), excluding model loading/initialization time.
+Measured on **NVIDIA GPU (FP16, 155 frames @ 30 FPS)** using `torch.cuda.synchronize()` around `time.perf_counter()` across the full tracking stream (`decode → track → mp4_write`, excluding model loading/initialization time, with dummy GPU warmup before frame 0).
 
 | Comparison | Refactored `Pipeline` (FP16) | Legacy `SegTracker` | Speedup | Latency Reduction |
 | :--- | :--- | :--- | :--- | :--- |
-| **vs. Legacy default (`sam_gap=100`, 18 obj)** | **`12.64s`** | `139.90s` | **11.07× faster** | **-91.0%** |
-| **vs. Legacy no re-SAM (1 obj)** | **`12.64s`** | `131.44s` | **10.40× faster** | **-90.4%** |
+| **vs. Legacy default (`sam_gap=100`, 18 obj)** | **`11.16s`** (`13.89 FPS`) | `139.90s` | **12.53× faster** | **-92.0%** |
+| **vs. Legacy no re-SAM (1 obj)** | **`11.16s`** (`13.89 FPS`) | `131.44s` | **11.77× faster** | **-91.5%** |
 
-> **Breakdown (Refactored `track_video_stream`):** `track` `10.02s` (79.2%) · `mp4_write` `1.52s` (12.0%) · `decode+h2d` `0.54s` (4.3%) · `draw+sync` `0.43s` (3.4%) · `mask_sync` `0.13s` (1.0%). Even with legacy periodic re-segmentation disabled and object count reduced to a single target, the refactored pipeline eliminates **90.4%** of total tracking latency.
+> **Pipeline gain:** Moving from the single-threaded tracking loop (`12.64s`) to a decoupled 3-thread pipeline (`decode` → `track` → `write`) with bounded queues and drop-oldest SSE previews cut an extra **1.48s (-11.7%)** by overlapping CPU video decode and MP4 encoding with GPU inference. Even with legacy periodic re-segmentation disabled and object count reduced to a single target, the refactored pipeline eliminates **91.5%** of total tracking latency.
 
 ### Legacy `SegTracker` vs. Refactored FastAPI Backend
 
